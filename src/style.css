@@ -89,6 +89,7 @@ input[type="text"]{width:100%; background:rgba(255,255,255,0.06); border:1px sol
 .music-controls{display:flex; align-items:center; justify-content:center; gap:14px; margin-bottom:10px;}
 .music-controls .ctl{width:30px; height:30px; display:flex; align-items:center; justify-content:center; color:var(--text); cursor:pointer;}
 .music-controls .ctl.play{width:38px; height:38px; background:#fff; color:#000; border-radius:50%;}
+.music-controls .ctl.active{color:var(--accent);}
 .music-controls svg{width:16px;height:16px;}
 .music-track{display:flex; align-items:center; justify-content:space-between; padding:6px 4px; border-radius:8px; font-size:12px; cursor:pointer;}
 .music-track:hover{background:rgba(255,255,255,0.06);} .music-track.playing{color:var(--accent);}

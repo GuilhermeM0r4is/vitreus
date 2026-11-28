@@ -5,69 +5,30 @@ import { check as checkForUpdate } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 
 /* ================= domain model ================= */
-interface Vec2 { x: number; y: number; }
-/** A token's light position relative to its own body, stored in the token's
- * *local* frame (as if the token were facing angle 0) rather than in raw
- * world-space dx/dy. Rotating it by the token's current `facing` (see
- * localOffsetToWorld) is what keeps the light glued to the same spot on the
- * token - e.g. "in its hand" - as the token turns, instead of staying
- * pinned to a fixed world direction while the token's art spins under it. */
-interface LightOffset { dx: number; dy: number; }
-function localOffsetToWorld(o: LightOffset, facing: number): LightOffset {
-  const c = Math.cos(facing), s = Math.sin(facing);
-  return { dx: o.dx * c - o.dy * s, dy: o.dx * s + o.dy * c };
-}
-function worldOffsetToLocal(o: LightOffset, facing: number): LightOffset {
-  const c = Math.cos(facing), s = Math.sin(facing);
-  // Inverse rotation (rotate by -facing): same matrix, transposed.
-  return { dx: o.dx * c + o.dy * s, dy: -o.dx * s + o.dy * c };
-}
-interface Camera { x: number; y: number; zoom: number; }
-
-interface TokenState { kind: string; assetId: string | null; radius: number; }
-interface Token {
-  id: string; kind: string; assetId: string | null;
-  x: number; y: number; r: number;
-  facing: number; facingTarget: number;
-  lightFacing: number; lightFacingTarget: number; followToken: boolean;
-  /** The light's angle relative to the token's own facing, maintained while
-   * followToken is on (captured the instant it's switched on, from whatever
-   * angle the light is at then, so "set 90°, re-enable follow" keeps
-   * following at 90° rather than snapping to 0°). Irrelevant while follow is
-   * off - the slider edits lightFacingTarget directly in that case. */
-  lightFacingOffset: number;
-  cone: number; light: boolean; lightOffset: LightOffset;
-  lightIntensity: number; lightRadius: number; lightColor: string;
-  locked: boolean; flip: boolean; flipScale: number;
-  layer: "back" | "normal" | "front";
-  sx: number; sy: number;
-  /** Merged token states (switchable with 1/2/.../9 on the keyboard). A plain
-   * token has no states; a merged token stores each state's visual (kind +
-   * assetId) here and `activeState` picks which one is currently shown. */
-  states: TokenState[]; activeState: number;
-}
-interface Wall { a: Vec2; b: Vec2; }
-interface LightPoint {
-  id: string; x: number; y: number; on: boolean; color: string;
-  intensity: number; radius: number; sx: number; sy: number;
-}
-interface MapObject {
-  id: string; assetId: string; x: number; y: number; w: number; h: number;
-  rotation: number; rotationTarget: number; locked: boolean;
-  layer: "back" | "normal" | "front";
-}
-interface AssetFolder { id: string; color: string; }
-interface TokenAsset { id: string; name: string; folderId: string; url: string; }
-interface MapAsset { id: string; name: string; folderId: string; url: string; }
-interface Track { id: string; name: string; url: string; cover: string | null; }
-interface DocumentImage { id: string; name: string; url: string; }
-interface Campaign { id: string; name: string; }
-interface WallHandle { wall: Wall; idx: number; end: "a" | "b"; }
-/** What gets fed into the renderer per frame for each light-emitting thing (token or torch). */
-interface LightSource {
-  x: number; y: number; facing: number; cone: number;
-  color: string; intensity: number; radius: number; flicker: number;
-}
+import {
+  localOffsetToWorld, worldOffsetToLocal, lerpAngle, hexToRgb,
+} from "./geometry";
+import {
+  PALETTE, ROT_LERP, TOKEN_MIN_R, TOKEN_MAX_R, uid, TOKEN_LAYERS,
+} from "./domain-types";
+import type {
+  Vec2, Camera, Token, Wall, LightPoint, MapObject,
+  AssetFolder, TokenAsset, MapAsset, Track, DocumentImage, Campaign,
+  WallHandle, LightSource,
+} from "./domain-types";
+import { icon, ic2 } from "./icons";
+import { initDocumentViewer, openDocumentViewer, closeDocumentViewer } from "./document-viewer";
+import { openAssetDeletePopup } from "./asset-delete-popup";
+import { openPalette, closePalette } from "./palette-popup";
+import { showNameModal } from "./name-modal";
+import {
+  initAssetImports, importTokenImage, importMapImage, importAudioTracks, importDocumentImages,
+} from "./asset-imports";
+import { numBox, syncRangeNum } from "./ui-helpers";
+import {
+  initLightSettingsPopup, openLightSettingsPopup, closeLightSettingsPopup,
+  isLightPopupOpenForToken, isClickInsideLightPopup,
+} from "./light-settings-popup";
 
 interface AppState {
   openTab: string | null; railOpen: boolean; tool: string;
@@ -82,7 +43,7 @@ interface AppState {
   tokenFolders: AssetFolder[]; currentFolder: string;
   mapFolders: AssetFolder[]; currentMapFolder: string;
   tokenAssets: TokenAsset[]; assetImages: Record<string, HTMLImageElement>;
-  tracks: Track[]; trackIndex: number; audioEl: HTMLAudioElement; audioAltEl: HTMLAudioElement;
+  tracks: Track[]; trackIndex: number; audioEl: HTMLAudioElement; audioAltEl: HTMLAudioElement; loopTrack: boolean;
   campaigns: Campaign[]; currentCampaignId: string | null; tokensSub: string;
   documents: DocumentImage[]; openDocument: string | null; documentZoom: number;
 }
@@ -90,12 +51,7 @@ interface AppState {
 const imageLoads: Record<string, Promise<HTMLImageElement | null> | undefined> = {};
 
 const ACCENT = "#8777a1";
-const PALETTE = ["#ffb3b3","#ffd9a6","#fff3a6","#c6f2c6","#b3dcff","#c9b3ff","#f3b3e0","#d6d6d6"];
-const ROT_LERP = 0.16;
-const TOKEN_MIN_R = 5, TOKEN_MAX_R = 300;
 const RENDER_SCALE = Math.min(devicePixelRatio, 1.5);
-const uid = (): string => Math.random().toString(36).slice(2, 10);
-const TOKEN_LAYERS: Token["layer"][] = ["back", "normal", "front"];
 
 /* ================= state ================= */
 const state: AppState = {
@@ -111,7 +67,7 @@ const state: AppState = {
   tokenFolders: [{ id: "root", color: PALETTE[0] }], currentFolder: "root",
   mapFolders: [{ id: "root", color: PALETTE[0] }], currentMapFolder: "root",
   tokenAssets: [], assetImages: {},
-  tracks: [], trackIndex: -1, audioEl: new Audio(), audioAltEl: new Audio(),
+  tracks: [], trackIndex: -1, audioEl: new Audio(), audioAltEl: new Audio(), loopTrack: false,
   campaigns: [], currentCampaignId: null, tokensSub: "tokens",
   documents: [], openDocument: null, documentZoom: 1,
 };
@@ -305,12 +261,6 @@ async function addMapObject(assetId: string, at: Vec2 = { x: state.camera.x, y: 
   markSceneDirty();
   return m;
 }
-function lerpAngle(a: number, b: number, t: number): number {
-  let diff = ((b - a + Math.PI) % (2 * Math.PI)) - Math.PI;
-  if (diff < -Math.PI) diff += 2 * Math.PI;
-  return a + diff * t;
-}
-
 /* ================= geometry ================= */
 function toScreen(x: number, y: number, cw: number, ch: number): Vec2 {
   return { x: cw / 2 + (x - state.camera.x) * state.camera.zoom, y: ch / 2 + (y - state.camera.y) * state.camera.zoom };
@@ -322,10 +272,6 @@ function toWorld(sx: number, sy: number, cw: number, ch: number): Vec2 {
 // (see refreshLightPolys below) - nothing left to do with it here.
 
 /* ================= lighting (two-pass: reveal fog, then tint) ================= */
-function hexToRgb(hex: string): [number, number, number] {
-  const n = parseInt(hex.slice(1), 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
 /** Identifies the *world-space* inputs to raycasting: which lights are on
  * and where/how they point, plus every wall. Camera x/y (panning) is
  * deliberately excluded - panning moves nothing in world space, only the
@@ -974,28 +920,6 @@ addEventListener("keydown", e => {
 
 /* ================= context menus ================= */
 const ctxmenu = document.getElementById("ctxmenu") as HTMLElement;
-const ICO2: Record<string, string> = {
-  rot: '<path d="M3 12a9 9 0 1 1 3 6.7M3 12v5h5"/>', plus: '<path d="M12 5v14M5 12h14"/>', minus: '<path d="M5 12h14"/>',
-  trash: '<path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-9 0 1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13"/>',
-  pin: '<circle cx="12" cy="10" r="3"/><path d="M12 21s-6-5.7-6-10a6 6 0 1 1 12 0c0 4.3-6 10-6 10z"/>',
-  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
-  unlock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.3-1.8"/>',
-  target: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/>',
-  front: '<path d="M12 19V5m0 0-4 4m4-4 4 4"/><path d="M5 20h14"/>',
-  back: '<path d="M12 5v14m0 0-4-4m4 4 4-4"/><path d="M5 4h14"/>',
-  dup: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
-  merge: '<circle cx="7" cy="7" r="3"/><circle cx="17" cy="17" r="3"/><path d="M9.1 9.1l5.8 5.8"/>',
-  refresh: '<path d="M3 12a9 9 0 0 1 15.4-6.4L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.4 6.4L3 16m0 5v-5h5"/>',
-  download: '<path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M5 19h14"/>',
-  select: '<path d="M5 3l5.5 15 2-6.2L19 10z"/>',
-  wall: '<path d="M4 6h16M4 12h16M4 18h16"/>',
-  bulb: '<path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.5 10.9c.6.4 1 1.1 1 1.9v.2h5v-.2c0-.8.4-1.5 1-1.9A6 6 0 0 0 12 3z"/>',
-  export: '<path d="M12 15V3m0 0-4 4m4-4 4 4"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
-  import: '<path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
-  camera: '<path d="M4 7h3l2-2h6l2 2h3a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.4"/>',
-  close: '<path d="M6 6l12 12M18 6 6 18"/>',
-};
-function ic2(n: string): string { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${ICO2[n]}</svg>`; }
 function positionMenu(x: number, y: number, h?: number): void {
   ctxmenu.style.left = Math.min(x + 10, innerWidth - 180) + "px";
   ctxmenu.style.top = Math.min(y + 10, innerHeight - (h || 240)) + "px";
@@ -1037,7 +961,7 @@ function openTokenMenu(t: Token, x: number, y: number): void {
     // Toggle: clicking the bulb again while its own popup is already open
     // for this token closes it, instead of tearing it down and immediately
     // reopening it (which looked like it was refusing to close at all).
-    if (lightPopup.classList.contains("open") && lightPopupTokenId === t.id) { closeLightSettingsPopup(); return; }
+    if (isLightPopupOpenForToken(t.id)) { closeLightSettingsPopup(); return; }
     const r = (ev.currentTarget as HTMLElement).getBoundingClientRect();
     openLightSettingsPopup(t, r.right, r.top);
   };
@@ -1048,79 +972,6 @@ function openTokenMenu(t: Token, x: number, y: number): void {
     (el as HTMLElement).onclick = () => { pushUndo(); setTokenState(t, +(el as HTMLElement).dataset.state!); openTokenMenu(t, x, y); };
   });
 }
-
-/* ================= token light settings popup =================
- * Split out of the token menu so the always-busy token menu doesn't show
- * five light-related rows (Light/Follow/Cone/Angle/Intensity/Radius/
- * Recenter) every time, whether or not the person is working with the
- * light right now. Opens as a small secondary popup next to the light
- * icon, the same way the color palette popup works. */
-const lightPopup = document.getElementById("lightPopup") as HTMLElement;
-let lightPopupTokenId: string | null = null;
-function openLightSettingsPopup(t: Token, x: number, y: number): void {
-  lightPopupTokenId = t.id;
-  lightPopup.innerHTML = `
-    <div class="ctx-row"><span>Light</span><div class="switch ${t.light ? "on" : ""}" id="pLight"></div></div>
-    <div class="ctx-row"><span>Follow token facing</span><div class="switch ${t.followToken ? "on" : ""}" id="pFollow"></div></div>
-    <div class="row" style="margin:6px 0 0;"><label><span>Cone</span>${numBox("pConeNum", 5, 360, t.cone)}</label><input type="range" id="pCone" min="5" max="360" value="${t.cone}"></div>
-    <div class="row" style="margin:6px 0 0;" id="pLARow"><label><span>Light angle</span>${numBox("pLANum", -180, 180, Math.round(t.lightFacingTarget * 180 / Math.PI))}</label><input type="range" id="pLA" min="-180" max="180" value="${Math.round(t.lightFacingTarget * 180 / Math.PI)}" ${t.followToken ? "disabled" : ""}></div>
-    <div class="row" style="margin:6px 0 0;"><label><span>Intensity</span>${numBox("pIntNum", 10, 400, t.lightIntensity ?? 100)}</label><input type="range" id="pInt" min="10" max="400" value="${t.lightIntensity ?? 100}"></div>
-    <div class="row" style="margin:6px 0 0;"><label><span>Radius</span>${numBox("pRadNum", 20, 800, t.lightRadius ?? 100)}</label><input type="range" id="pRad" min="20" max="800" value="${t.lightRadius ?? 100}"></div>
-    <div class="row" style="margin:8px 0 0;"><label><span>Color</span><span></span></label><input type="color" id="pColor" value="${t.lightColor || state.lightColor}"></div>
-    <div class="ctx-btns" style="margin-top:4px;">
-      <div class="ctx-btn" id="pReposition" title="Reposition light">${ic2("pin")}</div>
-      <div class="ctx-btn" id="pRecenter" title="Recenter light">${ic2("target")}</div>
-    </div>
-  `;
-  lightPopup.style.left = Math.min(x + 6, innerWidth - 206) + "px";
-  lightPopup.style.top = Math.min(y, innerHeight - 400) + "px";
-  lightPopup.classList.add("open");
-  const q2 = <T extends HTMLElement>(sel: string): T => lightPopup.querySelector(sel) as T;
-  q2<HTMLElement>("#pLight").onclick = e => { pushUndo(); t.light = !t.light; (e.target as HTMLElement).classList.toggle("on", t.light); };
-  q2<HTMLElement>("#pFollow").onclick = e => {
-    pushUndo(); t.followToken = !t.followToken; (e.target as HTMLElement).classList.toggle("on", t.followToken);
-    // Capture the relative offset *once*, right as follow turns on, from
-    // whatever angle the light is currently at - e.g. manually set to 90
-    // degrees while follow was off. From then on the per-frame loop holds
-    // that same offset from the token's facing as it turns. No capture
-    // needed when turning follow off; lightFacingTarget just stays put and
-    // the slider takes over editing it directly.
-    if (t.followToken) {
-      // Wrap into (-PI, PI] so the stored offset is always the shortest
-      // signed angle between the two, regardless of how many times either
-      // has wrapped around before now.
-      let diff = (t.lightFacingTarget - t.facingTarget) % (2 * Math.PI);
-      if (diff > Math.PI) diff -= 2 * Math.PI;
-      if (diff < -Math.PI) diff += 2 * Math.PI;
-      t.lightFacingOffset = diff;
-    }
-    openLightSettingsPopup(t, x, y);
-  };
-  syncRangeNum(q2("#pCone"), q2("#pConeNum"), v => { t.cone = v; markSceneDirty(); });
-  syncRangeNum(q2("#pLA"), q2("#pLANum"), v => { t.lightFacingTarget = v * Math.PI / 180; markSceneDirty(); });
-  syncRangeNum(q2("#pInt"), q2("#pIntNum"), v => { t.lightIntensity = v; markSceneDirty(); });
-  syncRangeNum(q2("#pRad"), q2("#pRadNum"), v => { t.lightRadius = v; markSceneDirty(); });
-  (q2<HTMLInputElement>("#pColor")).oninput = e => { t.lightColor = (e.target as HTMLInputElement).value; markSceneDirty(); };
-  q2<HTMLElement>("#pReposition").onclick = () => { state.repositioning = t.id; canvas.classList.add("reposition-mode"); closeLightSettingsPopup(); closeCtxMenu(); };
-  q2<HTMLElement>("#pRecenter").onclick = () => {
-    pushUndo(); t.lightOffset = { dx: 0, dy: 0 }; t.lightFacingTarget = t.facingTarget; t.lightFacingOffset = 0;
-    openLightSettingsPopup(t, x, y);
-  };
-}
-function closeLightSettingsPopup(): void { lightPopup.classList.remove("open"); lightPopupTokenId = null; }
-addEventListener("mousedown", e => {
-  // The bulb trigger button itself is deliberately excluded here: without
-  // this, clicking it a second time (to close the popup) hit this listener
-  // first on mousedown's capture phase - since the button lives in #ctxmenu,
-  // not #lightPopup, that counted as "outside" and closed the popup right
-  // then - and only afterward did the button's own click handler run, by
-  // which point the popup already looked closed, so its toggle check
-  // reopened it instead of leaving it closed. Letting the button's own
-  // onclick be the single source of truth for its own click fixes that.
-  const target = e.target as HTMLElement;
-  const isTriggerButton = target.closest && target.closest("#cLightPop");
-  if (lightPopup.classList.contains("open") && !lightPopup.contains(target) && !isTriggerButton) closeLightSettingsPopup();
-}, true);
 
 function openLightMenu(l: LightPoint, x: number, y: number): void {
   state.selectedLight = l.id;
@@ -1165,70 +1016,13 @@ addEventListener("mousedown", e => {
   // session" here - otherwise this listener saw it as an outside click and
   // closed everything (including the popup itself, via closeCtxMenu) before
   // the popup's own button handlers ever got to run.
-  const insideLightPopup = lightPopup.classList.contains("open") && lightPopup.contains(e.target as Node);
+  const insideLightPopup = isClickInsideLightPopup(e.target as Node);
   if (ctxmenu.classList.contains("open") && !ctxmenu.contains(e.target as Node) && !insideLightPopup && e.target !== canvas) closeCtxMenu();
 }, true);
 
 /* ================= color palette popup (folders: recolor + delete) ================= */
-const palettePopup = document.getElementById("palettePopup") as HTMLElement;
-function openPalette(x: number, y: number, onPick: (c: string) => void, onDelete: (() => void) | null): void {
-  palettePopup.innerHTML = "";
-  PALETTE.forEach(c => {
-    const sw = document.createElement("div"); sw.className = "sw"; sw.style.background = c;
-    sw.onclick = () => { onPick(c); closePalette(); };
-    palettePopup.appendChild(sw);
-  });
-  if (onDelete) {
-    const del = document.createElement("div"); del.className = "delsw"; del.innerHTML = icon("trash");
-    del.onclick = () => { onDelete(); closePalette(); };
-    palettePopup.appendChild(del);
-  }
-  palettePopup.style.left = Math.min(x, innerWidth - 150) + "px";
-  palettePopup.style.top = Math.min(y, innerHeight - 100) + "px";
-  palettePopup.classList.add("open");
-}
-function closePalette(): void { palettePopup.classList.remove("open"); }
-addEventListener("mousedown", e => {
-  if (palettePopup.classList.contains("open") && !palettePopup.contains(e.target as Node)) closePalette();
-}, true);
-
-/* ================= name modal (native dialogs aren't available in the webview) ================= */
-function showNameModal(title: string, placeholder: string, onConfirm: (name: string) => void): void {
-  const overlay = document.createElement("div"); overlay.id = "modalOverlay";
-  overlay.innerHTML = `<div id="modalBox"><div class="mt">${title}</div>
-    <input type="text" id="modalInput" placeholder="${placeholder}">
-    <div class="mrow"><button class="btn" id="modalCancel">Cancel</button><button class="btn primary" id="modalOk">Create</button></div></div>`;
-  document.body.appendChild(overlay);
-  const input = overlay.querySelector("#modalInput") as HTMLInputElement;
-  input.focus();
-  const close = () => overlay.remove();
-  (overlay.querySelector("#modalCancel") as HTMLElement).onclick = close;
-  overlay.addEventListener("mousedown", e => { if (e.target === overlay) close(); });
-  (overlay.querySelector("#modalOk") as HTMLElement).onclick = () => { const v = input.value.trim(); if (v) onConfirm(v); close(); };
-  input.onkeydown = e => {
-    if (e.key === "Enter") { const v = input.value.trim(); if (v) onConfirm(v); close(); }
-    if (e.key === "Escape") close();
-  };
-}
 
 /* ================= shared UI helpers ================= */
-const ICO: Record<string, string> = {
-  plus: '<path d="M12 5v14M5 12h14"/>', trash: '<path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-9 0 1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13"/>',
-  prev: '<path d="M19 5 9 12l10 7zM5 5v14"/>', next: '<path d="M5 5l10 7-10 7zM19 5v14"/>',
-  play: '<path d="M7 5l12 7-12 7z"/>', pause: '<path d="M7 5h3v14H7zM14 5h3v14h-3z"/>', chev: '<path d="m6 9 6 6 6-6"/>',
-};
-function icon(name: string): string { return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${ICO[name]}</svg>`; }
-function numBox(id: string, min: number, max: number, val: number): string {
-  return `<input type="number" id="${id}" min="${min}" max="${max}" value="${val}" style="width:52px; background:rgba(255,255,255,0.06); border:1px solid var(--border); border-radius:6px; color:var(--text); font-size:11px; padding:3px 5px; text-align:center; font-family:inherit;">`;
-}
-function syncRangeNum(range: HTMLInputElement, num: HTMLInputElement, onChange: (v: number) => void): void {
-  range.oninput = () => { num.value = range.value; onChange(+range.value); };
-  num.oninput = () => {
-    let v = +num.value; if (isNaN(v)) return;
-    v = Math.max(+num.min, Math.min(+num.max, v)); range.value = String(v); onChange(v);
-  };
-}
-
 /* ================= rail / panel ================= */
 const hamburger = document.getElementById("hamburger") as HTMLElement;
 const rail = document.getElementById("rail") as HTMLElement;
@@ -1276,19 +1070,6 @@ function folderRow(
  * folder (right-click an asset thumbnail). Deliberately not openPalette,
  * which always shows the full color swatch grid - irrelevant here, since a
  * single image has no color of its own to recolor. */
-const assetDeletePopup = document.getElementById("assetDeletePopup") as HTMLElement;
-function openAssetDeletePopup(x: number, y: number, onDelete: () => void): void {
-  assetDeletePopup.innerHTML = `<div class="delsw">${icon("trash")}</div>`;
-  (assetDeletePopup.firstElementChild as HTMLElement).onclick = () => { onDelete(); closeAssetDeletePopup(); };
-  assetDeletePopup.style.left = Math.min(x, innerWidth - 60) + "px";
-  assetDeletePopup.style.top = Math.min(y, innerHeight - 40) + "px";
-  assetDeletePopup.classList.add("open");
-}
-function closeAssetDeletePopup(): void { assetDeletePopup.classList.remove("open"); }
-addEventListener("mousedown", e => {
-  if (assetDeletePopup.classList.contains("open") && !assetDeletePopup.contains(e.target as Node)) closeAssetDeletePopup();
-}, true);
-
 /** Deletes one token image: removes it from the library (and its file on
  * disk, server-side) and drops it from state so it disappears from the
  * grid immediately. Any token already placed on the board keeps showing
@@ -1425,6 +1206,7 @@ function renderPanel(): void {
         <div class="ctl" id="prevBtn">${icon("prev")}</div>
         <div class="ctl play" id="playBtn">${icon(state.audioEl.paused ? "play" : "pause")}</div>
         <div class="ctl" id="nextBtn">${icon("next")}</div>
+        <div class="ctl${state.loopTrack ? " active" : ""}" id="loopBtn" title="Repeat current track">${icon("loop")}</div>
       </div>
       <button class="btn" id="importAudioBtn">${icon("plus")} Import tracks</button>
       <div class="hairline"></div>
@@ -1439,6 +1221,7 @@ function renderPanel(): void {
     (c.querySelector("#nextBtn") as HTMLElement).onclick = () => playTrack(Math.min(state.tracks.length - 1, state.trackIndex + 1));
     (c.querySelector("#playBtn") as HTMLElement).onclick = () => { if (!state.tracks.length) return; if (state.audioEl.paused) state.audioEl.play(); else state.audioEl.pause(); renderPanel(); };
     (c.querySelector("#importAudioBtn") as HTMLElement).onclick = importAudioTracks;
+    (c.querySelector("#loopBtn") as HTMLElement).onclick = () => { state.loopTrack = !state.loopTrack; renderPanel(); };
     const seek = c.querySelector("#seek") as HTMLInputElement;
     seek.oninput = e => { if (state.audioEl.duration) state.audioEl.currentTime = (+(e.target as HTMLInputElement).value / 100) * state.audioEl.duration; };
     state.audioEl.ontimeupdate = () => { if (state.audioEl.duration) seek.value = String((state.audioEl.currentTime / state.audioEl.duration) * 100); };
@@ -1539,7 +1322,12 @@ function nextTrackIndex(): number {
 }
 function wireAudioDeck(deck: HTMLAudioElement): void {
   deck.onended = () => {
-    if (deck === state.audioEl && state.tracks.length) playTrack(nextTrackIndex());
+    if (deck !== state.audioEl || !state.tracks.length) return;
+    // Looping replays the same track in place rather than crossfading to
+    // itself: playTrack(i) already takes the "same src, just restart"
+    // shortcut below whenever outgoing.src matches the requested track, so
+    // passing the current index straight through reuses that path exactly.
+    playTrack(state.loopTrack ? state.trackIndex : nextTrackIndex());
   };
 }
 wireAudioDeck(state.audioEl);
@@ -1592,137 +1380,17 @@ function playTrack(i: number): void {
   });
 }
 
-/* ================= file imports ================= */
-interface ImportedAsset { id: string; ext: string; name: string; }
-async function pickFiles(filters: { name: string; extensions: string[] }[], multiple: boolean): Promise<string[]> {
-  const res = await openDialog({ multiple, filters });
-  if (!res) return [];
-  return Array.isArray(res) ? res : [res];
-}
-async function importTokenImage(): Promise<void> {
-  const paths = await pickFiles([{ name: "Image", extensions: ["png", "jpg", "jpeg", "webp"] }], false);
-  for (const p of paths) {
-    const asset = await invoke<ImportedAsset>("import_asset", { sourcePath: p, kind: "token", folderId: state.currentFolder });
-    const src = convertFileSrc(await invoke<string>("asset_path", { id: asset.id, ext: asset.ext }));
-    state.tokenAssets.push({ id: asset.id, name: asset.name, folderId: state.currentFolder, url: src });
-  }
-}
-async function importMapImage(): Promise<void> {
-  const paths = await pickFiles([{ name: "Image", extensions: ["png", "jpg", "jpeg", "webp"] }], false);
-  for (const p of paths) {
-    const asset = await invoke<ImportedAsset>("import_asset", { sourcePath: p, kind: "map", folderId: state.currentMapFolder });
-    const src = convertFileSrc(await invoke<string>("asset_path", { id: asset.id, ext: asset.ext }));
-    state.maps.push({ id: asset.id, name: asset.name, folderId: state.currentMapFolder, url: src });
-  }
-}
-async function importAudioTracks(): Promise<void> {
-  const paths = await pickFiles([{ name: "Audio", extensions: ["mp3", "wav", "ogg", "m4a"] }], true);
-  for (const p of paths) {
-    const asset = await invoke<ImportedAsset>("import_asset", { sourcePath: p, kind: "audio", folderId: null });
-    const url = convertFileSrc(await invoke<string>("asset_path", { id: asset.id, ext: asset.ext }));
-    state.tracks.push({ id: asset.id, name: asset.name, url, cover: null });
-  }
-  if (state.trackIndex === -1 && state.tracks.length) playTrack(0); else renderPanel();
-}
 /* ================= document sheet viewer (side panel) ================= */
-const docViewer = document.getElementById("docViewer") as HTMLElement;
-const docViewerBody = document.getElementById("docViewerBody") as HTMLElement;
-const docViewerImg = document.getElementById("docViewerImg") as HTMLImageElement;
-const docViewerResize = document.getElementById("docViewerResize") as HTMLElement;
-const DOC_ZOOM_MIN = 0.25, DOC_ZOOM_MAX = 4;
-const DOC_WIDTH_MIN = 260, DOC_WIDTH_MAX_FRACTION = 0.9; // vs innerWidth, so it can't swallow the whole window
-const DOC_WIDTH_KEY = "vitreus-doc-viewer-width";
-function openDocumentViewer(id: string): void {
-  const doc = state.documents.find(d => d.id === id);
-  if (!doc) return;
-  state.openDocument = id; state.documentZoom = 1;
-  docViewerImg.src = doc.url;
-  docViewerImg.style.transform = "scale(1)";
-  docViewerBody.scrollLeft = 0; docViewerBody.scrollTop = 0;
-  docViewer.classList.add("open");
-}
-function closeDocumentViewer(): void {
-  state.openDocument = null;
-  docViewer.classList.remove("open");
-}
-function setDocumentZoom(z: number): void {
-  state.documentZoom = Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, z));
-  docViewerImg.style.transform = `scale(${state.documentZoom})`;
-}
-(document.getElementById("docZoomIn") as HTMLElement).innerHTML = ic2("plus");
-(document.getElementById("docZoomOut") as HTMLElement).innerHTML = ic2("minus");
-(document.getElementById("docClose") as HTMLElement).innerHTML = ic2("close");
-(document.getElementById("docZoomIn") as HTMLElement).onclick = () => setDocumentZoom(state.documentZoom + 0.25);
-(document.getElementById("docZoomOut") as HTMLElement).onclick = () => setDocumentZoom(state.documentZoom - 0.25);
-(document.getElementById("docClose") as HTMLElement).onclick = closeDocumentViewer;
-
-// --- panel width resize (drag the left edge) ---
-// Restores whatever width the person last dragged to, same idea as other
-// per-device UI preferences - stored locally, not part of the saved
-// campaign, since it's a property of the window, not the scene.
-try {
-  const savedWidth = localStorage.getItem(DOC_WIDTH_KEY);
-  if (savedWidth) docViewer.style.width = savedWidth + "px";
-} catch { /* localStorage unavailable (e.g. private mode) - fall back to the CSS default width */ }
-let resizingViewer = false, resizeStartX = 0, resizeStartWidth = 0;
-docViewerResize.addEventListener("mousedown", e => {
-  if (e.button !== 0) return; // only a plain left-click drags the handle
-  e.preventDefault();
-  resizingViewer = true; resizeStartX = e.clientX; resizeStartWidth = docViewer.getBoundingClientRect().width;
-  docViewer.classList.add("resizing"); docViewerResize.classList.add("active");
+// Open/close/zoom/resize/pan logic now lives in document-viewer.ts; this
+// just hands it the live state object once, at the same point in startup
+// the original inline code used to run (after `state` and the DOM both
+// already exist).
+initDocumentViewer(state);
+initLightSettingsPopup({
+  state, pushUndo, markSceneDirty, canvas,
+  beginReposition: tokenId => { state.repositioning = tokenId; closeCtxMenu(); },
 });
-addEventListener("mousemove", e => {
-  if (!resizingViewer) return;
-  // Dragging the *left* edge of a right-docked panel: moving the cursor
-  // left (negative delta) should widen it, so the new width is the start
-  // width minus how far right the cursor has moved.
-  const next = resizeStartWidth - (e.clientX - resizeStartX);
-  const max = innerWidth * DOC_WIDTH_MAX_FRACTION;
-  docViewer.style.width = Math.min(max, Math.max(DOC_WIDTH_MIN, next)) + "px";
-});
-addEventListener("mouseup", () => {
-  if (!resizingViewer) return;
-  resizingViewer = false;
-  docViewer.classList.remove("resizing"); docViewerResize.classList.remove("active");
-  try { localStorage.setItem(DOC_WIDTH_KEY, Math.round(docViewer.getBoundingClientRect().width).toString()); } catch { /* ignore */ }
-});
-
-// --- pan inside the viewer (left-click drag or middle-click drag) ---
-// overflow:auto already gives native scrollbars; this adds click-and-drag
-// panning on top, the way an image viewer or map tool usually works, for
-// both the primary mouse button and the middle button (common wheel-click
-// pan convention) without needing a modifier key.
-let panningDoc = false, panDocStartX = 0, panDocStartY = 0, panDocScrollX = 0, panDocScrollY = 0;
-docViewerBody.addEventListener("mousedown", e => {
-  if (e.button !== 0 && e.button !== 1) return; // left or middle only
-  e.preventDefault();
-  panningDoc = true; panDocStartX = e.clientX; panDocStartY = e.clientY;
-  panDocScrollX = docViewerBody.scrollLeft; panDocScrollY = docViewerBody.scrollTop;
-  docViewerBody.classList.add("panning");
-});
-addEventListener("mousemove", e => {
-  if (!panningDoc) return;
-  docViewerBody.scrollLeft = panDocScrollX - (e.clientX - panDocStartX);
-  docViewerBody.scrollTop = panDocScrollY - (e.clientY - panDocStartY);
-});
-addEventListener("mouseup", () => {
-  if (!panningDoc) return;
-  panningDoc = false;
-  docViewerBody.classList.remove("panning");
-});
-// Middle-click (auto-scroll icon / paste-on-Linux) has default browser
-// behaviors this panel doesn't want; suppressed only within the viewer.
-docViewerBody.addEventListener("auxclick", e => { if (e.button === 1) e.preventDefault(); });
-
-async function importDocumentImages(): Promise<void> {
-  const paths = await pickFiles([{ name: "Image", extensions: ["png", "jpg", "jpeg", "webp"] }], true);
-  for (const p of paths) {
-    const asset = await invoke<ImportedAsset>("import_asset", { sourcePath: p, kind: "document", folderId: null });
-    const url = convertFileSrc(await invoke<string>("asset_path", { id: asset.id, ext: asset.ext }));
-    state.documents.push({ id: asset.id, name: asset.name, url });
-  }
-  renderPanel();
-}
+initAssetImports({ state, renderPanel, playTrack });
 
 /* ================= campaigns (persisted natively by Rust, see commands.rs) ================= */
 interface Library {
