@@ -1,4 +1,5 @@
 use crate::lighting::{self, Point as GeoPoint, Wall as GeoWall};
+use crate::server::{SpectatorServer, SpectatorStatus};
 use crate::state::{AssetFolder, Campaign, Library, Scene, Wall};
 use image::{imageops::FilterType, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub struct AppState {
     pub data_dir: PathBuf,
+    pub spectator: Option<SpectatorServer>,
 }
 
 fn library_path(dir: &PathBuf) -> PathBuf {
@@ -61,7 +63,7 @@ fn valid_asset_id(value: &str) -> bool {
 fn valid_extension(kind: &str, extension: &str) -> bool {
     let extension = extension.to_ascii_lowercase();
     match kind {
-        "token" | "map" | "document" => matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp"),
+        "token" | "map" => matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp"),
         "audio" => matches!(extension.as_str(), "mp3" | "wav" | "ogg" | "m4a"),
         _ => false,
     }
@@ -83,7 +85,7 @@ fn copy_or_downscale_image(
     if u64::from(width) * u64::from(height) > MAX_SOURCE_PIXELS {
         return Err("Image dimensions are too large".into());
     }
-    let edge_limit = if kind == "map" || kind == "document" {
+    let edge_limit = if kind == "map" {
         MAX_MAP_EDGE
     } else {
         MAX_TOKEN_EDGE
@@ -519,7 +521,7 @@ pub fn import_asset(
     let dir = state.lock().unwrap().data_dir.clone();
     let adir = assets_dir(&dir);
     fs::create_dir_all(&adir).map_err(|e| e.to_string())?;
-    if !matches!(kind.as_str(), "token" | "map" | "audio" | "document") {
+    if !matches!(kind.as_str(), "token" | "map" | "audio") {
         return Err("Unsupported asset type".into());
     }
     let src = PathBuf::from(&source_path)
@@ -547,9 +549,6 @@ pub fn import_asset(
     if kind == "audio" {
         fs::copy(&src, &dest).map_err(|e| e.to_string())?;
     } else {
-        // "document" shares the image pipeline (and the map-sized edge
-        // limit set above) with "token"/"map" - it's just not tied to a
-        // folder or to any scene object the way those two are.
         if let Err(error) = copy_or_downscale_image(&src, &dest, &kind, &ext) {
             let _ = fs::remove_file(&dest);
             return Err(error);
@@ -573,9 +572,6 @@ pub fn import_asset(
         "audio" => {
             lib.tracks.push((id.clone(), name.clone()));
         }
-        "document" => {
-            lib.documents.push((id.clone(), name.clone()));
-        }
         _ => {}
     }
     if let Err(error) = save_library(&dir, &lib) {
@@ -597,7 +593,7 @@ pub fn asset_path(
 ) -> Result<String, String> {
     let dir = state.lock().unwrap().data_dir.clone();
     if !valid_asset_id(&id)
-        || !valid_extension("token", &ext) && !valid_extension("audio", &ext) && !valid_extension("document", &ext)
+        || !valid_extension("token", &ext) && !valid_extension("audio", &ext)
     {
         return Err("Invalid asset path request".into());
     }
@@ -610,13 +606,6 @@ pub fn asset_path(
         .or_else(|| {
             library
                 .tracks
-                .iter()
-                .find(|(asset_id, _)| asset_id == &id)
-                .map(|(_, name)| name)
-        })
-        .or_else(|| {
-            library
-                .documents
                 .iter()
                 .find(|(asset_id, _)| asset_id == &id)
                 .map(|(_, name)| name)
@@ -638,10 +627,10 @@ pub fn asset_path(
     Ok(p.to_string_lossy().to_string())
 }
 
-/// Removes one asset (a single token image, map image, audio track, or
-/// document image) from the library and deletes its file on disk. `kind`
-/// selects which collection to look in, same values as `import_asset`
-/// accepts ("token" | "map" | "audio" | "document"). Used both for
+/// Removes one asset (a single token image, map image, or audio track)
+/// from the library and deletes its file on disk. `kind` selects which
+/// collection to look in, same values as `import_asset` accepts
+/// ("token" | "map" | "audio"). Used both for
 /// deleting one asset directly and for deleting every asset that belonged
 /// to a folder that's being removed (see delete_folder) - in both cases
 /// the file is actually removed rather than just dropped from the index,
@@ -655,7 +644,7 @@ pub fn delete_asset(state: State<Mutex<AppState>>, kind: String, id: String) -> 
     }
     let mut lib = load_library(&dir);
     // Each arm removes the library entry (if present) and reports the file
-    // name(s) to delete on disk - a real track/document/token/map always has
+    // name(s) to delete on disk - a real track/token/map always has
     // a non-empty recorded name, so `Some(name)` vs `None` cleanly means
     // "found it" vs "nothing by that id existed", with no sentinel values.
     let removed_names: Option<Vec<String>> = match kind.as_str() {
@@ -665,18 +654,6 @@ pub fn delete_asset(state: State<Mutex<AppState>>, kind: String, id: String) -> 
             let before = lib.tracks.len();
             lib.tracks.retain(|(asset_id, _)| asset_id != &id);
             (lib.tracks.len() < before).then(Vec::new) // see fallback extension scan below
-        }
-        "document" => {
-            let mut removed_name = None;
-            lib.documents.retain(|(asset_id, name)| {
-                if asset_id == &id {
-                    removed_name = Some(name.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            removed_name.map(|name| vec![name])
         }
         _ => return Err("Unsupported asset type".into()),
     };
@@ -837,6 +814,80 @@ fn uid() -> String {
     format!("{n:x}")
 }
 
+fn resolve_frontend_dir(app: &AppHandle) -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("spectator"));
+        candidates.push(res_dir.join("dist"));
+        candidates.push(res_dir);
+    }
+    candidates.push(PathBuf::from("../dist"));
+    candidates.push(PathBuf::from("dist"));
+    for candidate in &candidates {
+        if candidate.join("spectator.html").is_file() {
+            return candidate.clone();
+        }
+    }
+    candidates.into_iter().next().unwrap_or_else(|| PathBuf::from("../dist"))
+}
+
+#[tauri::command]
+pub fn start_spectator_server(
+    app: AppHandle,
+    state: State<Mutex<AppState>>,
+    port: Option<u16>,
+) -> Result<SpectatorStatus, String> {
+    let mut guard = state.lock().unwrap();
+    if let Some(server) = &guard.spectator {
+        return Ok(server.status());
+    }
+    let frontend_dir = resolve_frontend_dir(&app);
+    let server = SpectatorServer::start(guard.data_dir.clone(), frontend_dir, port.unwrap_or(4170))?;
+    let status = server.status();
+    guard.spectator = Some(server);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn stop_spectator_server(state: State<Mutex<AppState>>) -> Result<SpectatorStatus, String> {
+    let server = state.lock().unwrap().spectator.take();
+    if let Some(server) = server {
+        server.stop();
+    }
+    Ok(SpectatorStatus {
+        running: false,
+        port: 4170,
+        token: String::new(),
+        clients: 0,
+        local_ip: None,
+    })
+}
+
+#[tauri::command]
+pub fn get_spectator_status(state: State<Mutex<AppState>>) -> Result<SpectatorStatus, String> {
+    let guard = state.lock().unwrap();
+    if let Some(server) = &guard.spectator {
+        Ok(server.status())
+    } else {
+        Ok(SpectatorStatus {
+            running: false,
+            port: 4170,
+            token: String::new(),
+            clients: 0,
+            local_ip: None,
+        })
+    }
+}
+
+#[tauri::command]
+pub fn push_spectator_snapshot(state: State<Mutex<AppState>>, payload: String) -> Result<(), String> {
+    let guard = state.lock().unwrap();
+    if let Some(server) = &guard.spectator {
+        server.push_snapshot(payload);
+    }
+    Ok(())
+}
+
 pub fn init_state(app: &AppHandle) -> AppState {
     let data_dir = app
         .path()
@@ -844,5 +895,8 @@ pub fn init_state(app: &AppHandle) -> AppState {
         .expect("no app data dir")
         .join("vitreus");
     let _ = fs::create_dir_all(&data_dir);
-    AppState { data_dir }
+    AppState {
+        data_dir,
+        spectator: None,
+    }
 }

@@ -158,11 +158,6 @@ pub struct Library {
     pub token_assets: HashMap<String, (String, String)>,
     pub map_assets: HashMap<String, (String, String)>,
     pub tracks: Vec<(String, String)>, // (id, file name)
-    /// Images added to the document sheet tab - a flat list like `tracks`
-    /// rather than a folder map like the token/map assets, since documents
-    /// aren't organized into folders.
-    #[serde(default)]
-    pub documents: Vec<(String, String)>, // (id, file name)
 }
 
 impl Default for AssetFolder {

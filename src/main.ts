@@ -6,23 +6,32 @@ import { relaunch } from "@tauri-apps/plugin-process";
 
 /* ================= domain model ================= */
 import {
-  localOffsetToWorld, worldOffsetToLocal, lerpAngle, hexToRgb,
+  localOffsetToWorld, worldOffsetToLocal, lerpAngle,
 } from "./geometry";
+import {
+  drawBaseBackground,
+  drawTokenBody,
+  drawWallSegments,
+  fallbackLightPolygonForCamera,
+  projectToScreen,
+  revealFogPolygon,
+  tintLightPolygon,
+} from "./renderer";
+import type { SpectatorFrame, SpectatorServerStatus } from "./spectator-protocol";
 import {
   PALETTE, ROT_LERP, TOKEN_MIN_R, TOKEN_MAX_R, uid, TOKEN_LAYERS,
 } from "./domain-types";
 import type {
   Vec2, Camera, Token, Wall, LightPoint, MapObject,
-  AssetFolder, TokenAsset, MapAsset, Track, DocumentImage, Campaign,
+  AssetFolder, TokenAsset, MapAsset, Track, Campaign,
   WallHandle, LightSource,
 } from "./domain-types";
 import { icon, ic2 } from "./icons";
-import { initDocumentViewer, openDocumentViewer, closeDocumentViewer } from "./document-viewer";
 import { openAssetDeletePopup } from "./asset-delete-popup";
 import { openPalette, closePalette } from "./palette-popup";
 import { showNameModal } from "./name-modal";
 import {
-  initAssetImports, importTokenImage, importMapImage, importAudioTracks, importDocumentImages,
+  initAssetImports, importTokenImage, importMapImage, importAudioTracks,
 } from "./asset-imports";
 import { numBox, syncRangeNum } from "./ui-helpers";
 import {
@@ -45,7 +54,6 @@ interface AppState {
   tokenAssets: TokenAsset[]; assetImages: Record<string, HTMLImageElement>;
   tracks: Track[]; trackIndex: number; audioEl: HTMLAudioElement; audioAltEl: HTMLAudioElement; loopTrack: boolean;
   campaigns: Campaign[]; currentCampaignId: string | null; tokensSub: string;
-  documents: DocumentImage[]; openDocument: string | null; documentZoom: number;
 }
 
 const imageLoads: Record<string, Promise<HTMLImageElement | null> | undefined> = {};
@@ -69,7 +77,6 @@ const state: AppState = {
   tokenAssets: [], assetImages: {},
   tracks: [], trackIndex: -1, audioEl: new Audio(), audioAltEl: new Audio(), loopTrack: false,
   campaigns: [], currentCampaignId: null, tokensSub: "tokens",
-  documents: [], openDocument: null, documentZoom: 1,
 };
 
 /* ================= undo ================= */
@@ -263,7 +270,7 @@ async function addMapObject(assetId: string, at: Vec2 = { x: state.camera.x, y: 
 }
 /* ================= geometry ================= */
 function toScreen(x: number, y: number, cw: number, ch: number): Vec2 {
-  return { x: cw / 2 + (x - state.camera.x) * state.camera.zoom, y: ch / 2 + (y - state.camera.y) * state.camera.zoom };
+  return projectToScreen(x, y, state.camera, cw, ch);
 }
 function toWorld(sx: number, sy: number, cw: number, ch: number): Vec2 {
   return { x: state.camera.x + (sx - cw / 2) / state.camera.zoom, y: state.camera.y + (sy - ch / 2) / state.camera.zoom };
@@ -290,93 +297,29 @@ function worldSignature(sampleCount: number): number {
   for (const w of state.walls) { mix(w.a.x); mix(w.a.y); mix(w.b.x); mix(w.b.y); }
   return h;
 }
-function clipToPoly(c: CanvasRenderingContext2D, poly: Vec2[], src: LightSource, originS: Vec2, cw: number, ch: number, baseRadius: number): boolean {
-  if (poly.length < 3) return false;
-  // For a cone light, `poly` (whether it came from the Rust raycast or from
-  // fallbackLightPolygon) already includes the light's own position as the
-  // wedge's apex and is cut off exactly at the cone's edges - it's a
-  // complete, correct wedge on its own. An extra arc-shaped clip on top used
-  // to be layered here as a backstop, but it used a different radius and
-  // angle source than the real wall-aware polygon, and the two disagreeing
-  // approximations were what produced a boxy/rectangular look at narrow
-  // cone angles instead of a clean triangle. No second clip needed now.
-  void src; void originS; void baseRadius;
-  c.beginPath();
-  poly.forEach((p, i) => { const s = toScreen(p.x, p.y, cw, ch); if (i === 0) c.moveTo(s.x, s.y); else c.lineTo(s.x, s.y); });
-  c.closePath(); c.clip();
-  return true;
-}
 function revealFog(src: LightSource, poly: Vec2[], cw: number, ch: number): void {
-  const baseRadius = 360 * ((src.radius ?? 100) / 100);
-  const originS = toScreen(src.x, src.y, cw, ch);
-  fogCtx.save();
-  if (!clipToPoly(fogCtx, poly, src, originS, cw, ch, baseRadius)) { fogCtx.restore(); return; }
-  const inten = (src.intensity ?? 100) / 100;
-  const grad = fogCtx.createRadialGradient(originS.x, originS.y, 0, originS.x, originS.y, baseRadius);
-  grad.addColorStop(0, `rgba(255,255,255,${Math.min(1, 0.97 * inten)})`);
-  grad.addColorStop(0.3, `rgba(255,255,255,${Math.min(1, 0.8 * inten)})`);
-  grad.addColorStop(0.65, `rgba(255,255,255,${Math.min(1, 0.4 * inten)})`);
-  grad.addColorStop(1, "rgba(255,255,255,0)");
-  fogCtx.globalCompositeOperation = "destination-out";
-  fogCtx.filter = "blur(2px)";
-  fogCtx.fillStyle = grad;
-  fogCtx.fillRect(originS.x - baseRadius, originS.y - baseRadius, baseRadius * 2, baseRadius * 2);
-  fogCtx.filter = "none";
-  fogCtx.restore();
-}
-function fillTintGradient(c: CanvasRenderingContext2D, src: LightSource, origin: Vec2, radius: number, strength: number): void {
-  const [r, g, b] = hexToRgb(src.color || state.lightColor);
-  const intensity = ((src.intensity ?? 100) / 100) * (src.flicker || 1) * strength;
-  const gradient = c.createRadialGradient(origin.x, origin.y, 0, origin.x, origin.y, radius);
-  gradient.addColorStop(0, `rgba(${r},${g},${b},${Math.min(1, 0.7 * intensity)})`);
-  gradient.addColorStop(0.14, `rgba(${r},${g},${b},${Math.min(1, 0.5 * intensity)})`);
-  gradient.addColorStop(0.48, `rgba(${r},${g},${b},${Math.min(1, 0.22 * intensity)})`);
-  gradient.addColorStop(0.78, `rgba(${r},${g},${b},${Math.min(1, 0.06 * intensity)})`);
-  gradient.addColorStop(1, `rgba(${r},${g},${b},0)`);
-  c.fillStyle = gradient;
-  c.fillRect(origin.x - radius, origin.y - radius, radius * 2, radius * 2);
+  revealFogPolygon(fogCtx, src, poly, state.camera, cw, ch);
 }
 function tintLight(src: LightSource, poly: Vec2[], cw: number, ch: number): void {
-  const baseRadius = 360 * ((src.radius ?? 100) / 100);
-  const originS = toScreen(src.x, src.y, cw, ch);
-  if (src.cone < 359.5) {
-    // This used to clone `src` into a wider "penumbra" copy so clipToPoly's
-    // own arc-clip (since removed - see clipToPoly's comment) would use a
-    // softer edge. Neither clipToPoly nor fillTintGradient reads `.cone`
-    // anymore, so the clone was dead weight: an object allocation every
-    // frame, for every cone light, that no longer changed anything.
-    ctx.save();
-    if (clipToPoly(ctx, poly, src, originS, cw, ch, baseRadius)) {
-      ctx.globalCompositeOperation = "lighter";
-      fillTintGradient(ctx, src, originS, baseRadius, 0.16);
-    }
-    ctx.restore();
-  }
-  ctx.save();
-  if (!clipToPoly(ctx, poly, src, originS, cw, ch, baseRadius)) { ctx.restore(); return; }
-  ctx.globalCompositeOperation = "lighter";
-  fillTintGradient(ctx, src, originS, baseRadius, 1);
-  ctx.restore();
+  tintLightPolygon(ctx, src, poly, state.camera, state.lightColor, cw, ch);
 }
 
 /* ================= glyphs ================= */
 function drawTokenGlyph(t: Token): void {
   const img = t.assetId ? state.assetImages[t.assetId] ?? null : null;
   if (!img && t.assetId) void ensureTokenImage(t.assetId);
-  ctx.save(); ctx.translate(t.sx, t.sy);
-  const s = t.r * state.camera.zoom * 0.4;
-  ctx.rotate(t.facing + Math.PI / 2);
-  ctx.scale(t.flipScale ?? 1, 1);
-  if (img) {
-    const d = t.r * state.camera.zoom * 2;
-    const scale = Math.min(d / img.width, d / img.height);
-    ctx.drawImage(img, -img.width * scale / 2, -img.height * scale / 2, img.width * scale, img.height * scale);
-  } else {
-    ctx.fillStyle = "#e4e4e6";
-    if (t.kind === "tri") { ctx.beginPath(); ctx.moveTo(0, -s); ctx.lineTo(s * 0.86, s * 0.7); ctx.lineTo(-s * 0.86, s * 0.7); ctx.closePath(); ctx.fill(); }
-    else { ctx.beginPath(); ctx.arc(0, 0, s, 0, Math.PI * 2); ctx.fill(); }
-  }
-  ctx.restore();
+  drawTokenBody(
+    ctx,
+    t.sx,
+    t.sy,
+    t.r,
+    state.camera.zoom,
+    t.facing,
+    t.flipScale ?? 1,
+    t.kind,
+    img,
+    t.id === state.selectedToken,
+  );
   if (t.id === state.selectedToken) {
     if (t.light) {
       const worldOff = localOffsetToWorld(t.lightOffset, t.facing);
@@ -416,22 +359,10 @@ function drawMapObject(c: CanvasRenderingContext2D, m: MapObject, cw: number, ch
 
 /* ================= render loop ================= */
 function drawBase(c: CanvasRenderingContext2D, w: number, h: number): void {
-  const g = c.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, Math.max(w, h) * 0.75);
-  g.addColorStop(0, "#1c1c1e"); g.addColorStop(1, "#000");
-  c.fillStyle = g; c.fillRect(0, 0, w, h);
+  drawBaseBackground(c, w, h);
 }
 function drawWallsStatic(c: CanvasRenderingContext2D, cw: number, ch: number): void {
-  c.lineCap = "round";
-  state.walls.forEach((w, i) => {
-    const a = toScreen(w.a.x, w.a.y, cw, ch), b = toScreen(w.b.x, w.b.y, cw, ch);
-    c.strokeStyle = i === state.selectedWall ? ACCENT : "rgba(255,255,255,0.55)";
-    c.lineWidth = i === state.selectedWall ? 3 : 2;
-    c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
-    if (state.tool === "walls") {
-      c.fillStyle = i === state.selectedWall ? ACCENT : "rgba(255,255,255,0.7)";
-      [a, b].forEach(p => { c.beginPath(); c.arc(p.x, p.y, 4, 0, Math.PI * 2); c.fill(); });
-    }
-  });
+  drawWallSegments(c, state.walls, state.camera, cw, ch, state.selectedWall, state.tool === "walls");
 }
 
 /* Static layer: background + map objects + walls. These only change on an
@@ -507,17 +438,7 @@ function rebuildFogCanvas(lights: LightSource[], polys: Vec2[][], cw: number, ch
 }
 
 function fallbackLightPolygon(source: LightSource): Vec2[] {
-  const radius = (360 * ((source.radius ?? 100) / 100)) / state.camera.zoom;
-  const points: Vec2[] = [];
-  const cone = Math.min(360, Math.max(5, source.cone));
-  const start = cone >= 359.5 ? -Math.PI : source.facing - (cone * Math.PI / 360);
-  const sweep = cone >= 359.5 ? Math.PI * 2 : cone * Math.PI / 180;
-  const samples = cone >= 359.5 ? 32 : 16;
-  for (let index = 0; index <= samples; index += 1) {
-    const angle = start + sweep * (index / samples);
-    points.push({ x: source.x + Math.cos(angle) * radius, y: source.y + Math.sin(angle) * radius });
-  }
-  return cone >= 359.5 ? points : [{ x: source.x, y: source.y }, ...points];
+  return fallbackLightPolygonForCamera(source, state.camera.zoom);
 }
 
 /** Kicks off the Rust-side raycast for the current light set, in the
@@ -656,18 +577,12 @@ function render(): void {
   for (const layer of TOKEN_LAYERS) {
     for (const t of state.tokens) {
       if (t.layer !== layer) continue;
-      const hasImg = t.assetId && state.assetImages[t.assetId];
-      if (!hasImg) {
-        const selected = t.id === state.selectedToken;
-        ctx.save(); ctx.beginPath(); ctx.arc(t.sx, t.sy, t.r * state.camera.zoom, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(28,28,30,0.96)"; ctx.fill();
-        ctx.lineWidth = selected ? 2 : 1; ctx.strokeStyle = selected ? ACCENT : "rgba(255,255,255,0.3)"; ctx.stroke();
-        ctx.restore();
-      }
       drawTokenGlyph(t);
     }
   }
   ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(frontCanvas, 0, 0); ctx.restore();
+
+  scheduleSpectatorPush();
 
   if (animationActive) requestRender();
   else if (ambientLightActive) requestAmbientLightRender();
@@ -879,7 +794,6 @@ addEventListener("keydown", e => {
   if (e.key === "Escape") {
     state.wallDraft = null; state.repositioning = null;
     if (state.mergingToken) { state.mergingToken = null; canvas.classList.remove("merge-mode"); }
-    if (state.openDocument) closeDocumentViewer();
     closeCtxMenu(); closePalette(); closeLightSettingsPopup();
   }
   if (e.key === "Backspace") {
@@ -1225,21 +1139,6 @@ function renderPanel(): void {
     const seek = c.querySelector("#seek") as HTMLInputElement;
     seek.oninput = e => { if (state.audioEl.duration) state.audioEl.currentTime = (+(e.target as HTMLInputElement).value / 100) * state.audioEl.duration; };
     state.audioEl.ontimeupdate = () => { if (state.audioEl.duration) seek.value = String((state.audioEl.currentTime / state.audioEl.duration) * 100); };
-  } else if (state.openTab === "documents") {
-    c.innerHTML = `
-      <h2>Documents</h2>
-      <div class="asset-grid" id="docGrid"></div>
-    `;
-    const grid = c.querySelector("#docGrid") as HTMLElement;
-    state.documents.forEach(d => {
-      const el = document.createElement("div"); el.className = "asset-item"; el.title = d.name;
-      const img = document.createElement("img"); img.src = d.url; img.loading = "lazy"; el.appendChild(img);
-      el.onclick = () => openDocumentViewer(d.id);
-      grid.appendChild(el);
-    });
-    const addEl = document.createElement("div"); addEl.className = "folder-add"; addEl.title = "Import images";
-    addEl.innerHTML = icon("plus"); addEl.onclick = importDocumentImages;
-    grid.appendChild(addEl);
   } else if (state.openTab === "settings") {
     const onDefault = !state.currentCampaignId;
     c.innerHTML = `
@@ -1258,6 +1157,21 @@ function renderPanel(): void {
         <div class="ctx-btn" id="resetView" title="Reset camera">${ic2("camera")}</div>
       </div>
       <button class="btn danger" id="wipeData">${icon("trash")} Clear local data</button>
+      <div class="hairline"></div>
+      <div class="row">
+        <label><span>Spectator sharing</span><span>${spectatorStatus.running ? `${spectatorStatus.clients} watching` : "Off"}</span></label>
+        ${spectatorStatus.running ? `
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input type="text" id="spectatorUrl" readonly value="${escapeHtml(spectatorShareUrl())}" style="flex:1; font-size:11px;">
+            <div class="ctx-btn" id="copySpectatorUrl" title="Copy link" style="flex:0 0 30px; width:30px; height:28px;">${ic2("plus")}</div>
+          </div>
+          <button class="btn danger" id="toggleSpectator" style="margin-top:6px;">Stop sharing</button>
+          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Port ${spectatorStatus.port}. See HOSTING.md for internet/tunnel access.</div>
+        ` : `
+          <button class="btn" id="toggleSpectator">Start sharing (read-only)</button>
+          ${spectatorError ? `<div style="font-size:11px; color:#ff8a8a; margin-top:4px;">${escapeHtml(spectatorError)}</div>` : ""}
+        `}
+      </div>
       <div class="hairline"></div>
       <div class="toggle-row" style="justify-content:flex-start; gap:8px;">
         <span style="flex:1;">${updateStatusLabel()}</span>
@@ -1293,7 +1207,143 @@ function renderPanel(): void {
     if (updCheck) updCheck.onclick = () => { void checkForUpdates(false); };
     const updInstall = c.querySelector("#updInstall") as HTMLElement | null;
     if (updInstall) updInstall.onclick = () => { void installPendingUpdate(); };
+    const toggleSpec = c.querySelector("#toggleSpectator") as HTMLElement | null;
+    if (toggleSpec) toggleSpec.onclick = () => { void toggleSpectatorSharing(); };
+    const copySpec = c.querySelector("#copySpectatorUrl") as HTMLElement | null;
+    if (copySpec) copySpec.onclick = () => {
+      const url = spectatorShareUrl();
+      if (url && navigator.clipboard) void navigator.clipboard.writeText(url);
+    };
   }
+}
+let spectatorStatus: SpectatorServerStatus = { running: false, port: 4170, token: "", clients: 0, local_ip: null };
+let spectatorError = "";
+let spectatorPushTimer: number | null = null;
+let lastSpectatorKey = "";
+let spectatorPollTimer: number | null = null;
+
+function spectatorShareUrl(): string {
+  if (!spectatorStatus.running) return "";
+  const host = spectatorStatus.local_ip || "localhost";
+  return `http://${host}:${spectatorStatus.port}/?t=${spectatorStatus.token}`;
+}
+
+function buildSpectatorFrame(): SpectatorFrame {
+  const assetIds = new Set<string>();
+  const tokens = state.tokens.map(t => {
+    if (t.assetId) assetIds.add(t.assetId);
+    return {
+      id: t.id, kind: t.kind, assetId: t.assetId,
+      x: t.x, y: t.y, r: t.r,
+      facing: t.facing, lightFacing: t.lightFacing, cone: t.cone,
+      light: t.light, lightOffset: { dx: t.lightOffset.dx, dy: t.lightOffset.dy },
+      lightIntensity: t.lightIntensity ?? 100, lightRadius: t.lightRadius ?? 100,
+      lightColor: t.lightColor || state.lightColor,
+      flip: t.flip, layer: t.layer,
+    };
+  });
+  const mapObjects = state.mapObjects.map(m => {
+    assetIds.add(m.assetId);
+    return {
+      id: m.id, assetId: m.assetId,
+      x: m.x, y: m.y, w: m.w, h: m.h,
+      rotation: m.rotation, layer: m.layer,
+    };
+  });
+  const lights = state.lights.map(l => ({
+    id: l.id, x: l.x, y: l.y, on: l.on,
+    color: l.color || state.lightColor, intensity: l.intensity, radius: l.radius,
+  }));
+  const currentTrack = state.trackIndex >= 0 ? state.tracks[state.trackIndex] ?? null : null;
+  const audio = currentTrack ? {
+    trackId: currentTrack.id,
+    playing: !state.audioEl.paused,
+    currentTime: state.audioEl.currentTime || 0,
+    loop: state.loopTrack,
+    volume: state.audioEl.volume,
+    sentAt: Date.now(),
+  } : null;
+  const polys: [number, number][][] = cachedPolys
+    ? cachedPolys.map(poly => poly.map(p => [Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10]))
+    : [];
+  return {
+    asset_ids: Array.from(assetIds),
+    audio_track_id: currentTrack ? currentTrack.id : null,
+    view: {
+      camera: { x: state.camera.x, y: state.camera.y, zoom: state.camera.zoom },
+      width: innerWidth,
+      height: innerHeight,
+      darkness: state.darkness,
+      lightColor: state.lightColor,
+      absoluteDarkness: state.absoluteDarkness,
+    },
+    tokens,
+    walls: state.walls,
+    lights,
+    mapObjects,
+    polys,
+    audio,
+  };
+}
+
+function pushSpectatorNow(force = false): void {
+  if (!spectatorStatus.running) return;
+  const frame = buildSpectatorFrame();
+  // Exclude `sentAt` and minor audio time ticks from the dedupe key so idle
+  // renders never broadcast redundant frames.
+  const key = JSON.stringify({
+    ...frame,
+    audio: frame.audio
+      ? {
+          trackId: frame.audio.trackId,
+          playing: frame.audio.playing,
+          loop: frame.audio.loop,
+          volume: Math.round(frame.audio.volume * 100),
+          bucket: Math.floor(frame.audio.currentTime / 2),
+        }
+      : null,
+  });
+  if (!force && key === lastSpectatorKey) return;
+  lastSpectatorKey = key;
+  const payload = JSON.stringify(frame);
+  void invoke("push_spectator_snapshot", { payload }).catch(() => {});
+}
+
+function scheduleSpectatorPush(): void {
+  if (!spectatorStatus.running || spectatorPushTimer != null) return;
+  spectatorPushTimer = window.setTimeout(() => {
+    spectatorPushTimer = null;
+    pushSpectatorNow();
+  }, 50);
+}
+
+async function toggleSpectatorSharing(): Promise<void> {
+  spectatorError = "";
+  try {
+    if (spectatorStatus.running) {
+      spectatorStatus = await invoke<SpectatorServerStatus>("stop_spectator_server");
+      lastSpectatorKey = "";
+      if (spectatorPushTimer != null) { window.clearTimeout(spectatorPushTimer); spectatorPushTimer = null; }
+      if (spectatorPollTimer != null) { window.clearInterval(spectatorPollTimer); spectatorPollTimer = null; }
+    } else {
+      spectatorStatus = await invoke<SpectatorServerStatus>("start_spectator_server", { port: 4170 });
+      lastSpectatorKey = "";
+      pushSpectatorNow(true);
+      if (spectatorPollTimer != null) window.clearInterval(spectatorPollTimer);
+      spectatorPollTimer = window.setInterval(async () => {
+        if (!spectatorStatus.running) return;
+        try {
+          const next = await invoke<SpectatorServerStatus>("get_spectator_status");
+          const changed = next.clients !== spectatorStatus.clients || next.running !== spectatorStatus.running;
+          spectatorStatus = next;
+          if (changed && state.openTab === "settings") renderPanel();
+        } catch { /* ignore */ }
+      }, 3000);
+    }
+  } catch (e) {
+    spectatorError = String(e);
+  }
+  if (state.openTab === "settings") renderPanel();
 }
 function updateStatusLabel(): string {
   switch (updateStatus) {
@@ -1321,6 +1371,9 @@ function nextTrackIndex(): number {
   return state.tracks.length ? (state.trackIndex + 1 + state.tracks.length) % state.tracks.length : -1;
 }
 function wireAudioDeck(deck: HTMLAudioElement): void {
+  deck.addEventListener("play", () => { if (deck === state.audioEl) pushSpectatorNow(true); });
+  deck.addEventListener("pause", () => { if (deck === state.audioEl) pushSpectatorNow(true); });
+  deck.addEventListener("seeked", () => { if (deck === state.audioEl) pushSpectatorNow(true); });
   deck.onended = () => {
     if (deck !== state.audioEl || !state.tracks.length) return;
     // Looping replays the same track in place rather than crossfading to
@@ -1367,6 +1420,7 @@ function playTrack(i: number): void {
       state.audioEl = incoming;
       state.audioAltEl = outgoing;
       audioFadeFrame = null;
+      pushSpectatorNow(true);
       renderPanel();
     };
     audioFadeFrame = requestAnimationFrame(fade);
@@ -1380,12 +1434,6 @@ function playTrack(i: number): void {
   });
 }
 
-/* ================= document sheet viewer (side panel) ================= */
-// Open/close/zoom/resize/pan logic now lives in document-viewer.ts; this
-// just hands it the live state object once, at the same point in startup
-// the original inline code used to run (after `state` and the DOM both
-// already exist).
-initDocumentViewer(state);
 initLightSettingsPopup({
   state, pushUndo, markSceneDirty, canvas,
   beginReposition: tokenId => { state.repositioning = tokenId; closeCtxMenu(); },
@@ -1401,7 +1449,6 @@ interface Library {
   token_assets: Record<string, [string, string]>;
   map_assets: Record<string, [string, string]>;
   tracks: [string, string][];
-  documents: [string, string][];
 }
 function sceneSnapshot() {
   // snake_case keys to match the Rust Scene/Token/etc structs directly (serde).
@@ -1517,12 +1564,6 @@ async function hydrateLibraryAssets(library: Library): Promise<void> {
     const ext = fname.split(".").pop()!;
     const url = convertFileSrc(await invoke<string>("asset_path", { id, ext }));
     state.tracks.push({ id, name: fname, url, cover: null });
-  }
-  for (const [id, fname] of library.documents || []) {
-    if (state.documents.some(doc => doc.id === id)) continue;
-    const ext = fname.split(".").pop()!;
-    const url = convertFileSrc(await invoke<string>("asset_path", { id, ext }));
-    state.documents.push({ id, name: fname, url });
   }
 }
 

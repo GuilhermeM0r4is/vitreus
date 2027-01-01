@@ -50,7 +50,6 @@ export interface AssetFolder { id: string; color: string; }
 export interface TokenAsset { id: string; name: string; folderId: string; url: string; }
 export interface MapAsset { id: string; name: string; folderId: string; url: string; }
 export interface Track { id: string; name: string; url: string; cover: string | null; }
-export interface DocumentImage { id: string; name: string; url: string; }
 export interface Campaign { id: string; name: string; }
 export interface WallHandle { wall: Wall; idx: number; end: "a" | "b"; }
 /** What gets fed into the renderer per frame for each light-emitting thing (token or torch). */

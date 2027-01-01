@@ -3,6 +3,7 @@
 
 mod commands;
 mod lighting;
+mod server;
 mod state;
 
 use std::sync::Mutex;
@@ -33,6 +34,10 @@ fn main() {
             commands::delete_asset,
             commands::delete_asset_folder,
             commands::compute_visibility_batch,
+            commands::start_spectator_server,
+            commands::stop_spectator_server,
+            commands::get_spectator_status,
+            commands::push_spectator_snapshot,
             commands::clear_all_data,
         ])
         .run(tauri::generate_context!())
