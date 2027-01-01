@@ -1,0 +1,11 @@
+{
+  "version": "0.1.5",
+  "notes": "Added read-only spectator mode, synced audio, removed documents tab, new icon.",
+  "pub_date": "2027-01-01T18:00:00Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "<contents of Vitreus.app.tar.gz.sig>",
+      "url": "https://github.com/GuilhermeM0r4is/vitreus/releases/download/v0.1.5/Vitreus.app.tar.gz"
+    }
+  }
+}
