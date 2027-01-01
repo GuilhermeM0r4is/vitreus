@@ -91,29 +91,47 @@ function markSceneDirty(): void {
   saveTimer = window.setTimeout(() => { void saveCurrentScene(); }, 1200);
 }
 function snapshotScene(): string {
+  // Deep serialize all mutable fields (including merged token `states` and
+  // `lightOffset`) so later edits never corrupt older undo snapshots.
   return JSON.stringify({
-    tokens: state.tokens.map(t => ({ ...t })),
-    walls: state.walls.map(w => ({ a: { ...w.a }, b: { ...w.b } })),
+    tokens: state.tokens.map(t => ({
+      ...t,
+      lightOffset: { dx: t.lightOffset.dx, dy: t.lightOffset.dy },
+      states: (t.states || []).map(st => ({ ...st })),
+    })),
+    walls: state.walls.map(w => ({ a: { x: w.a.x, y: w.a.y }, b: { x: w.b.x, y: w.b.y } })),
     lights: state.lights.map(l => ({ ...l })),
     mapObjects: state.mapObjects.map(m => ({ ...m })),
   });
 }
 function pushUndo(): void {
   undoStack.push(snapshotScene());
-  if (undoStack.length > 3) undoStack.shift();
+  if (undoStack.length > 30) undoStack.shift();
   markSceneDirty();
 }
 function doUndo(): void {
   const raw = undoStack.pop();
   if (!raw) return;
   const s = JSON.parse(raw);
-  state.tokens = s.tokens; state.walls = s.walls; state.lights = s.lights; state.mapObjects = s.mapObjects || [];
-  state.tokens.forEach(token => { token.layer ??= "normal"; });
-  state.mapObjects.forEach(map => { map.layer ??= "back"; });
+  state.tokens = (s.tokens || []).map((token: Token) => ({
+    ...token,
+    layer: token.layer ?? "normal",
+    lightOffset: token.lightOffset ?? { dx: 0, dy: 0 },
+    states: Array.isArray(token.states) ? token.states : [],
+    activeState: token.activeState ?? 0,
+  }));
+  state.walls = s.walls || [];
+  state.lights = s.lights || [];
+  state.mapObjects = (s.mapObjects || []).map((map: MapObject) => ({
+    ...map,
+    layer: map.layer ?? "back",
+  }));
   state.selectedToken = null; state.selectedWall = null; state.selectedMap = null;
+  invalidateStaticLayer();
   closeCtxMenu();
   if (state.openTab) renderPanel();
   markSceneDirty();
+  requestRender();
 }
 
 /* ================= canvas + fog layer ================= */
@@ -790,14 +808,13 @@ canvas.addEventListener("wheel", e => {
 }, { passive: false });
 addEventListener("keydown", e => {
   requestRender();
-  if (e.ctrlKey && (e.key === "z" || e.key === "Z")) { e.preventDefault(); doUndo(); return; }
+  if ((e.ctrlKey || e.metaKey) && (e.key === "z" || e.key === "Z")) { e.preventDefault(); doUndo(); return; }
   if (e.key === "Escape") {
     state.wallDraft = null; state.repositioning = null;
     if (state.mergingToken) { state.mergingToken = null; canvas.classList.remove("merge-mode"); }
     closeCtxMenu(); closePalette(); closeLightSettingsPopup();
   }
-  if (e.key === "Backspace") {
-    if (state.selectedToken) { pushUndo(); state.tokens = state.tokens.filter(t => t.id !== state.selectedToken); state.selectedToken = null; closeCtxMenu(); return; }
+  if (e.key === "Backspace" || e.key === "Delete") {
     if (state.selectedWall != null) { pushUndo(); state.walls.splice(state.selectedWall, 1); state.selectedWall = null; if (state.openTab) renderPanel(); return; }
     if (state.selectedMap) {
       const m = state.mapObjects.find(m => m.id === state.selectedMap);
@@ -847,27 +864,20 @@ function openTokenMenu(t: Token, x: number, y: number): void {
     : "";
   ctxmenu.innerHTML = `
     <div class="ctx-btns">
-      <div class="ctx-btn" id="cRotL" title="Rotate">${ic2("rot")}</div><div class="ctx-btn" id="cMinus" title="Smaller">${ic2("minus")}</div>
-      <div class="ctx-btn" id="cPlus" title="Bigger">${ic2("plus")}</div><div class="ctx-btn danger" id="cDel" title="Delete">${ic2("trash")}</div>
-    </div>
-    <div class="ctx-btns">
       <div class="ctx-btn" id="cLockBtn" title="${t.locked ? "Unlock" : "Lock"} token">${ic2(t.locked ? "unlock" : "lock")}</div>
       <div class="ctx-btn" id="cDup" title="Duplicate">${ic2("dup")}</div>
       <div class="ctx-btn" id="cMerge" title="Merge with another token">${ic2("merge")}</div>
-      <div class="ctx-btn" id="cReposition" title="Reposition light">${ic2("pin")}</div>
+      <div class="ctx-btn danger" id="cDel" title="Delete">${ic2("trash")}</div>
     </div>
     ${stateRow}
     <div class="ctx-btns">
       <div class="ctx-btn" id="cSendBack" title="Send to back layer">${ic2("back")}</div>
       <div class="ctx-btn" id="cBringFront" title="Bring to front layer">${ic2("front")}</div>
-      <div class="ctx-btn${t.light ? " active" : ""}" id="cLightPop" title="Light settings">${ic2("bulb")}</div>
+      <div class="ctx-btn" id="cLightPop" title="Light settings">${ic2("bulb")}</div>
     </div>
   `;
-  positionMenu(x, y, t.states.length >= 2 ? 180 : 140);
-  q<HTMLElement>("#cRotL").onclick = () => { pushUndo(); t.facingTarget -= Math.PI / 6; };
-  q<HTMLElement>("#cMinus").onclick = () => { pushUndo(); resizeToken(t, t.r - 6); };
-  q<HTMLElement>("#cPlus").onclick = () => { pushUndo(); resizeToken(t, t.r + 6); };
-  q<HTMLElement>("#cDel").onclick = () => { pushUndo(); state.tokens = state.tokens.filter(x => x.id !== t.id); closeCtxMenu(); };
+  positionMenu(x, y, t.states.length >= 2 ? 150 : 110);
+  q<HTMLElement>("#cDel").onclick = () => { pushUndo(); state.tokens = state.tokens.filter(x => x.id !== t.id); state.selectedToken = null; closeCtxMenu(); requestRender(); };
   q<HTMLElement>("#cLockBtn").onclick = () => { pushUndo(); t.locked = !t.locked; openTokenMenu(t, x, y); };
   q<HTMLElement>("#cDup").onclick = () => { const copy = duplicateToken(t); closeCtxMenu(); selectToken(copy.id); };
   q<HTMLElement>("#cMerge").onclick = () => { beginMergeToken(t); closeCtxMenu(); };
@@ -1036,7 +1046,7 @@ function renderPanel(): void {
     ];
     c.innerHTML = `
       <h2>Tools</h2>
-      <div class="ctx-btns">${toolBtns.map(([t, ic, label]) =>
+      <div class="tool-stack">${toolBtns.map(([t, ic, label]) =>
         `<div class="ctx-btn${state.tool === t ? " active" : ""}" data-t="${t}" title="${label}">${ic2(ic)}</div>`).join("")}</div>
       ${state.tool === "walls" && state.selectedWall != null ? `<div class="ctx-btn danger" id="delWall" title="Delete selected wall" style="width:100%; margin-bottom:5px;">${ic2("trash")}</div>` : ""}
       ${state.tool === "walls" ? `<div class="toggle-row" style="margin-top:4px;"><span>Snap to grid</span><div class="switch ${state.snap ? "on" : ""}" id="snapT"></div></div>` : ""}
@@ -1061,7 +1071,7 @@ function renderPanel(): void {
       <h2>Lighting</h2>
       <div class="row"><label><span>Darkness</span>${numBox("dNum", 0, 100, state.darkness)}</label><input type="range" id="darkness" min="0" max="100" value="${state.darkness}"></div>
       <div class="row"><label><span>Color</span><span></span></label><input type="color" id="color" value="${state.lightColor}"></div>
-      <div class="toggle-row"><span>Absolute darkness</span><div class="switch ${state.absoluteDarkness ? "on" : ""}" id="dk"></div></div>
+      <div class="toggle-row"><span>Absolute</span><div class="switch ${state.absoluteDarkness ? "on" : ""}" id="dk"></div></div>
     `;
     syncRangeNum(c.querySelector("#darkness") as HTMLInputElement, c.querySelector("#dNum") as HTMLInputElement, v => { state.darkness = v; });
     (c.querySelector("#color") as HTMLInputElement).oninput = e => { state.lightColor = (e.target as HTMLInputElement).value; markSceneDirty(); };
@@ -1168,7 +1178,7 @@ function renderPanel(): void {
           <button class="btn danger" id="toggleSpectator" style="margin-top:6px;">Stop sharing</button>
           <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Port ${spectatorStatus.port}. See HOSTING.md for internet/tunnel access.</div>
         ` : `
-          <button class="btn" id="toggleSpectator">Start sharing (read-only)</button>
+          <button class="btn" id="toggleSpectator">Start sharing</button>
           ${spectatorError ? `<div style="font-size:11px; color:#ff8a8a; margin-top:4px;">${escapeHtml(spectatorError)}</div>` : ""}
         `}
       </div>

@@ -62,7 +62,7 @@ export function openLightSettingsPopup(t: Token, x: number, y: number): void {
   lightPopupTokenId = t.id;
   lightPopup.innerHTML = `
     <div class="ctx-row"><span>Light</span><div class="switch ${t.light ? "on" : ""}" id="pLight"></div></div>
-    <div class="ctx-row"><span>Follow token facing</span><div class="switch ${t.followToken ? "on" : ""}" id="pFollow"></div></div>
+    <div class="ctx-row"><span>Follow Facing</span><div class="switch ${t.followToken ? "on" : ""}" id="pFollow"></div></div>
     <div class="row" style="margin:6px 0 0;"><label><span>Cone</span>${numBox("pConeNum", 5, 360, t.cone)}</label><input type="range" id="pCone" min="5" max="360" value="${t.cone}"></div>
     <div class="row" style="margin:6px 0 0;" id="pLARow"><label><span>Light angle</span>${numBox("pLANum", -180, 180, Math.round(t.lightFacingTarget * 180 / Math.PI))}</label><input type="range" id="pLA" min="-180" max="180" value="${Math.round(t.lightFacingTarget * 180 / Math.PI)}" ${t.followToken ? "disabled" : ""}></div>
     <div class="row" style="margin:6px 0 0;"><label><span>Intensity</span>${numBox("pIntNum", 10, 400, t.lightIntensity ?? 100)}</label><input type="range" id="pInt" min="10" max="400" value="${t.lightIntensity ?? 100}"></div>
@@ -73,7 +73,7 @@ export function openLightSettingsPopup(t: Token, x: number, y: number): void {
       <div class="ctx-btn" id="pRecenter" title="Recenter light">${ic2("target")}</div>
     </div>
   `;
-  lightPopup.style.left = Math.min(x + 6, innerWidth - 206) + "px";
+  lightPopup.style.left = Math.min(x + 6, innerWidth - 182) + "px";
   lightPopup.style.top = Math.min(y, innerHeight - 400) + "px";
   lightPopup.classList.add("open");
   const q2 = <T extends HTMLElement>(sel: string): T => lightPopup.querySelector(sel) as T;
