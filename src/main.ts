@@ -1227,7 +1227,7 @@ function renderPanel(): void {
             <div class="ctx-btn" id="copySpectatorUrl" title="Copy link" style="flex:0 0 30px; width:30px; height:28px;">${ic2("plus")}</div>
           </div>
           <button class="btn danger" id="toggleSpectator" style="margin-top:6px;">Stop sharing</button>
-          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Port ${spectatorStatus.port}. See HOSTING.md for internet/tunnel access.</div>
+          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">Port ${spectatorStatus.port}. See docs/HOSTING.md for internet/tunnel access.</div>
         ` : `
           <button class="btn" id="toggleSpectator">Start sharing</button>
           ${spectatorError ? `<div style="font-size:11px; color:#ff8a8a; margin-top:4px;">${escapeHtml(spectatorError)}</div>` : ""}

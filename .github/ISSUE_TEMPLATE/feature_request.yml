@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement, platform port idea, or new capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to see?
+      description: Describe the feature or improvement and the problem it solves.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Alternatives or context
+      description: Any constraints (e.g. keeping it lightweight or zero-database).

@@ -43,7 +43,7 @@ You can also view these anytime from the **wrench icon** inside the **Tools** me
 
 Vitreus includes a built-in, token-gated, read-only spectator server (default port `4170`). When sharing is turned on, friends open your link in any browser on macOS, Windows, Linux, or mobile — they don't need to install anything.
 
-See **[HOSTING.md](HOSTING.md)** for full instructions covering:
+See **[docs/HOSTING.md](docs/HOSTING.md)** for full instructions covering:
 - **Cloudflare Quick Tunnel** (easiest over the internet, no router setup)
 - **Tailscale** (private mesh, no public URL)
 - **LAN / Same Wi-Fi**
@@ -72,7 +72,12 @@ npm run tauri build  # build release bundles (.app / .dmg + updater artifacts)
 ```text
 index.html                  DM desktop UI shell
 spectator.html              Standalone read-only browser viewer (~4.7 kB gzipped)
-HOSTING.md                  Self-hosting guide (Cloudflare Tunnel, Tailscale, LAN)
+docs/
+  HOSTING.md                Self-hosting guide (Cloudflare Tunnel, Tailscale, LAN)
+.github/
+  CONTRIBUTING.md           Contributor & porting guide
+  ISSUE_TEMPLATE/           Bug report & feature request templates
+  workflows/ci.yml          Frontend build & Rust test CI
 src/
   main.ts                   DM UI, state, undo, audio, spectator sync
   spectator.ts              Read-only browser WebSocket client + audio sync
@@ -89,3 +94,11 @@ src-tauri/src/
   server.rs                 On-demand HTTP + WebSocket spectator & audio server
   state.rs                  Shared serde scene/campaign/library structs
 ```
+
+---
+
+## Contributing & License
+
+Contributions, bug reports, and Windows/Linux ports are welcome — see [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md).
+
+Licensed under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE). Noncommercial use, modification, and porting are allowed; commercial use requires permission.
