@@ -963,12 +963,14 @@ function openTab(tab: string): void {
   state.openTab = tab;
   document.querySelectorAll(".rail-btn").forEach(b => b.classList.toggle("active", (b as HTMLElement).dataset.tab === tab));
   subpanel.classList.add("open");
+  subpanel.classList.toggle("tab-tools", tab === "tools");
+  subpanel.classList.toggle("tab-lighting", tab === "lighting");
   renderPanel();
 }
 function closeTab(): void {
   state.openTab = null;
   document.querySelectorAll(".rail-btn").forEach(b => b.classList.remove("active"));
-  subpanel.classList.remove("open");
+  subpanel.classList.remove("open", "tab-tools", "tab-lighting");
   resetTool();
 }
 document.querySelectorAll(".rail-btn").forEach(btn => btn.addEventListener("click", () => openTab((btn as HTMLElement).dataset.tab!)));
@@ -982,7 +984,12 @@ function folderRow(
   folders.forEach(f => {
     const sq = document.createElement("div"); sq.className = "folder-sq" + (f.id === currentId ? " active" : ""); sq.style.background = f.color;
     sq.onclick = () => onSelect(f.id);
-    sq.oncontextmenu = e => { e.preventDefault(); openPalette(e.clientX, e.clientY, c => onRecolor(f, c), folders.length > 1 ? () => onDelete(f) : null); };
+    sq.oncontextmenu = e => {
+      e.preventDefault();
+      // Never offer delete on the "root" folder (also enforced server-side).
+      const canDelete = f.id !== "root" && folders.length > 1;
+      openPalette(e.clientX, e.clientY, c => onRecolor(f, c), canDelete ? () => onDelete(f) : null);
+    };
     wrap.appendChild(sq);
   });
   const add = document.createElement("div"); add.className = "folder-add"; add.innerHTML = icon("plus"); add.onclick = onAdd;
@@ -1016,17 +1023,25 @@ async function deleteMapAsset(id: string): Promise<void> {
  * via right-click when more than one folder exists, and root always stays
  * in the list), so this never needs to guard against deleting it itself. */
 async function deleteTokenFolder(folderId: string): Promise<void> {
+  if (folderId === "root") return;
   try { await invoke("delete_asset_folder", { kind: "token", folderId }); } catch (e) { console.error("delete_asset_folder(token) failed", e); return; }
+  // Match backend behavior: rescue any tokens from the deleted folder back into "root".
+  state.tokenAssets.forEach(a => { if (a.folderId === folderId) a.folderId = "root"; });
   state.tokenFolders = state.tokenFolders.filter(f => f.id !== folderId);
-  state.tokenAssets = state.tokenAssets.filter(a => a.folderId !== folderId);
-  if (state.currentFolder === folderId) state.currentFolder = state.tokenFolders[0].id;
+  if (state.currentFolder === folderId) {
+    state.currentFolder = state.tokenFolders.find(f => f.id === "root")?.id ?? state.tokenFolders[0].id;
+  }
   renderPanel();
 }
 async function deleteMapFolder(folderId: string): Promise<void> {
+  if (folderId === "root") return;
   try { await invoke("delete_asset_folder", { kind: "map", folderId }); } catch (e) { console.error("delete_asset_folder(map) failed", e); return; }
+  // Match backend behavior: rescue any maps from the deleted folder back into "root".
+  state.maps.forEach(m => { if (m.folderId === folderId) m.folderId = "root"; });
   state.mapFolders = state.mapFolders.filter(f => f.id !== folderId);
-  state.maps = state.maps.filter(m => m.folderId !== folderId);
-  if (state.currentMapFolder === folderId) state.currentMapFolder = state.mapFolders[0].id;
+  if (state.currentMapFolder === folderId) {
+    state.currentMapFolder = state.mapFolders.find(f => f.id === "root")?.id ?? state.mapFolders[0].id;
+  }
   renderPanel();
 }
 
@@ -1034,6 +1049,39 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>'"]/g, character => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;",
   })[character]!);
+}
+
+function showBindingsModal(): void {
+  const existing = document.getElementById("modalOverlay");
+  if (existing) existing.remove();
+  const overlay = document.createElement("div");
+  overlay.id = "modalOverlay";
+  const rows: [string, string][] = [
+    ["Q / E", "Rotate token"],
+    ["Q / R", "Rotate map"],
+    ["+ / -", "Resize token or map"],
+    ["F", "Flip token horizontally"],
+    ["1 – 9", "Switch merged token state"],
+    ["Ctrl / Cmd + Z", "Undo"],
+    ["Backspace / Del", "Delete selected wall or map"],
+    ["Esc", "Cancel action / close menus"],
+    ["Double-click", "Open token / light / map menu"],
+    ["Right-click folder", "Recolor or delete folder"],
+    ["Right-click asset", "Delete asset"],
+  ];
+  overlay.innerHTML = `
+    <div id="modalBox" style="width:270px;">
+      <div class="mt" style="font-weight:600; color:var(--text);">Keybindings</div>
+      <div class="bindings-list">
+        ${rows.map(([k, d]) => `<div class="binding-row"><span>${d}</span><span class="binding-key">${k}</span></div>`).join("")}
+      </div>
+      <button class="btn primary" id="closeBindingsBtn" style="margin:0;">Close</button>
+    </div>
+  `;
+  const close = () => overlay.remove();
+  overlay.onclick = e => { if (e.target === overlay) close(); };
+  (overlay.querySelector("#closeBindingsBtn") as HTMLElement).onclick = close;
+  document.body.appendChild(overlay);
 }
 
 function renderPanel(): void {
@@ -1048,8 +1096,10 @@ function renderPanel(): void {
       <h2>Tools</h2>
       <div class="tool-stack">${toolBtns.map(([t, ic, label]) =>
         `<div class="ctx-btn${state.tool === t ? " active" : ""}" data-t="${t}" title="${label}">${ic2(ic)}</div>`).join("")}</div>
-      ${state.tool === "walls" && state.selectedWall != null ? `<div class="ctx-btn danger" id="delWall" title="Delete selected wall" style="width:100%; margin-bottom:5px;">${ic2("trash")}</div>` : ""}
-      ${state.tool === "walls" ? `<div class="toggle-row" style="margin-top:4px;"><span>Snap to grid</span><div class="switch ${state.snap ? "on" : ""}" id="snapT"></div></div>` : ""}
+      <div class="hairline" style="margin:7px 0;"></div>
+      <div class="ctx-btn" id="showBindingsBtn" title="Keybindings" style="width:100%; height:28px;">${ic2("wrench")}</div>
+      ${state.tool === "walls" && state.selectedWall != null ? `<div class="ctx-btn danger" id="delWall" title="Delete selected wall" style="width:100%; margin-top:5px;">${ic2("trash")}</div>` : ""}
+      ${state.tool === "walls" ? `<div class="toggle-row" style="margin-top:6px; flex-direction:column; gap:5px; font-size:10.5px;"><span>Snap</span><div class="switch ${state.snap ? "on" : ""}" id="snapT"></div></div>` : ""}
     `;
     c.querySelectorAll("[data-t]").forEach(el => {
       const d = el as HTMLElement;
@@ -1062,6 +1112,7 @@ function renderPanel(): void {
         renderPanel();
       };
     });
+    (c.querySelector("#showBindingsBtn") as HTMLElement).onclick = showBindingsModal;
     const dw = c.querySelector("#delWall") as HTMLElement | null;
     if (dw) dw.onclick = () => { pushUndo(); state.walls.splice(state.selectedWall!, 1); state.selectedWall = null; renderPanel(); };
     const sn = c.querySelector("#snapT") as HTMLElement | null;
@@ -1084,7 +1135,7 @@ function renderPanel(): void {
     if (sub === "tokens") {
       body.appendChild(folderRow(state.tokenFolders, state.currentFolder,
         id => { state.currentFolder = id; renderPanel(); },
-        () => { const id = uid(); state.tokenFolders.push({ id, color: PALETTE[state.tokenFolders.length % PALETTE.length] }); state.currentFolder = id; persistMeta(); renderPanel(); },
+        () => { const id = uid(); state.tokenFolders.push({ id, color: PALETTE[state.tokenFolders.length % PALETTE.length] }); state.currentFolder = id; void persistMeta(); renderPanel(); },
         (f, color) => { f.color = color; persistMeta(); renderPanel(); },
         f => { void deleteTokenFolder(f.id); }));
       const grid = document.createElement("div"); grid.className = "asset-grid";

@@ -43,7 +43,7 @@ Best when your friends are on different networks and you don't want to touch you
    ```
 4. Cloudflare prints a temporary `https://....trycloudflare.com` URL.
 5. Append the session token from Vitreus and send the link to your players:
-   ```text
+   ```
    https://your-random-name.trycloudflare.com/?t=<token>
    ```
 6. When the session ends, press `Ctrl+C` in the terminal to close the tunnel.

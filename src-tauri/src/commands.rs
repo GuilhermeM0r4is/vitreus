@@ -682,11 +682,9 @@ pub fn delete_asset(state: State<Mutex<AppState>>, kind: String, id: String) -> 
     Ok(())
 }
 
-/// Removes a token/map asset folder and every asset inside it - actually
-/// deleting those assets (library entry + file on disk), not moving them
-/// into another folder. `kind` is "token" or "map". The "root" folder
-/// can't be deleted (same rule the frontend already enforces by always
-/// keeping it in the list); this command enforces it again server-side.
+/// Removes a token/map asset folder and safely moves any assets inside it
+/// back to the "root" folder instead of deleting their files on disk.
+/// `kind` is "token" or "map". The "root" folder can't be deleted.
 #[tauri::command]
 pub fn delete_asset_folder(
     state: State<Mutex<AppState>>,
@@ -709,22 +707,15 @@ pub fn delete_asset_folder(
     if !folders.iter().any(|f| f.id == folder_id) {
         return Err("Folder does not exist".into());
     }
-    let to_remove: Vec<(String, String)> = assets
-        .iter()
-        .filter(|(_, (fid, _))| fid == &folder_id)
-        .map(|(id, (_, name))| (id.clone(), name.clone()))
-        .collect();
-    for (id, _) in &to_remove {
-        assets.remove(id);
-    }
-    folders.retain(|f| f.id != folder_id);
-    save_library(&dir, &lib)?;
-    for (id, name) in &to_remove {
-        if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) {
-            let _ = fs::remove_file(asset_file(&dir, id, &ext.to_ascii_lowercase()));
+    // Rescue any assets that belonged to the deleted folder into "root" so
+    // deleting a folder can never wipe out imported token/map images.
+    for (_, (fid, _)) in assets.iter_mut() {
+        if fid == &folder_id {
+            *fid = "root".into();
         }
     }
-    Ok(())
+    folders.retain(|f| f.id != folder_id);
+    save_library(&dir, &lib)
 }
 
 #[derive(Serialize, Deserialize)]

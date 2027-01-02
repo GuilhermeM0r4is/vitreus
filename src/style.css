@@ -30,6 +30,9 @@ body{background:var(--bg); font-family:-apple-system,BlinkMacSystemFont,"SF Pro 
   box-shadow:0 14px 40px rgba(0,0,0,.5); padding:14px; overflow-y:auto;
   transform:translateX(14px) scale(.97); opacity:0; pointer-events:none; transition:transform .18s cubic-bezier(.2,.8,.2,1), opacity .15s ease; z-index:34;}
 #subpanel.open{transform:translateX(0) scale(1); opacity:1; pointer-events:auto;}
+#subpanel.tab-tools{width:auto; min-width:68px; max-width:130px; padding:11px 10px;}
+#subpanel.tab-tools h2{text-align:center; margin-bottom:9px;}
+#subpanel.tab-lighting{width:228px;}
 #subpanel h2{margin:0 0 12px; font-size:12.5px; font-weight:600; color:var(--text-dim); letter-spacing:.2px;}
 .row{margin-bottom:14px;} .row label{display:flex; justify-content:space-between; font-size:12px; color:var(--text-dim); margin-bottom:7px;}
 .row label span:last-child{color:var(--text); font-variant-numeric:tabular-nums;}
@@ -78,7 +81,10 @@ input[type="text"]{width:100%; background:rgba(255,255,255,0.06); border:1px sol
   box-shadow:0 14px 40px rgba(0,0,0,.55); padding:9px; z-index:55; display:none;}
 #lightPopup.open{display:block;}
 .tool-stack{display:flex; flex-direction:column; gap:5px; margin-bottom:5px;}
-.tool-stack .ctx-btn{flex:none; width:100%; height:30px;}
+.tool-stack .ctx-btn{flex:none; width:100%; min-width:34px; height:30px;}
+.bindings-list{display:flex; flex-direction:column; gap:6px; margin-bottom:10px;}
+.binding-row{display:flex; align-items:center; justify-content:space-between; gap:12px; font-size:12px; color:var(--text-dim);}
+.binding-key{font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; color:var(--text); background:rgba(255,255,255,0.08); border:1px solid var(--border); border-radius:6px; padding:2px 6px; white-space:nowrap;}
 .ctx-row{display:flex; align-items:center; justify-content:space-between; padding:6px 4px; font-size:11.5px; color:var(--text-dim);}
 .ctx-btns{display:flex; gap:5px; margin-bottom:5px;}
 .ctx-btn{flex:1; height:28px; border-radius:7px; border:1px solid var(--border); background:rgba(255,255,255,0.05); color:var(--text); display:flex; align-items:center; justify-content:center; cursor:pointer;}
